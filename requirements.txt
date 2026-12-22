@@ -2,3 +2,4 @@ streamlit>=1.50,<2
 scikit-learn==1.6.1
 numpy
 joblib
+nltk
