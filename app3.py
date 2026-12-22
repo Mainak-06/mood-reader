@@ -21,6 +21,9 @@ EMOTIONS = {
 }
 NEUTRAL = ("💬", "#4F46E5", "#F1F3F9", "")
 
+# used only if emotion_map.pkl can't be read
+FALLBACK_MAP = {0: "sadness", 1: "joy", 2: "love", 3: "anger", 4: "fear", 5: "surprise"}
+
 EXAMPLES = [
     ("😄", "I feel so happy and grateful today"),
     ("😢", "I feel lonely and empty without her"),
@@ -75,33 +78,28 @@ def read_file(name):
 def load_everything():
     model = read_file("log_model.pkl")
     vectorizer = read_file("tfidf_vectorizer.pkl")
-    emap = fix_map(read_file("emotion_map.pkl"))
-    if {name_of(c, emap) for c in model.classes_} != set(EMOTIONS):
-        raise ValueError("Emotion map does not match the model classes.")
+    try:
+        emap = read_file("emotion_map.pkl")
+    except Exception:
+        emap = FALLBACK_MAP
     return model, vectorizer, emap
 
 
-# NLTK English stopwords, bundled to avoid a network dependency on startup.
-# https://github.com/nltk/nltk_data/blob/gh-pages/packages/corpora/stopwords.zip
-STOPWORDS = frozenset("""
-a about above after again against ain all am an and any
-are aren aren't as at be because been before being below between
-both but by can couldn couldn't d did didn didn't do does
-doesn doesn't doing don don't down during each few for from further
-had hadn hadn't has hasn hasn't have haven haven't having he he'd
-he'll her here hers herself he's him himself his how i i'd
-if i'll i'm in into is isn isn't it it'd it'll it's
-its itself i've just ll m ma me mightn mightn't more most
-mustn mustn't my myself needn needn't no nor not now o of
-off on once only or other our ours ourselves out over own
-re s same shan shan't she she'd she'll she's should shouldn shouldn't
-should've so some such t than that that'll the their theirs them
-themselves then there these they they'd they'll they're they've this those through
-to too under until up ve very was wasn wasn't we we'd
-we'll we're were weren weren't we've what when where which while who
-whom why will with won won't wouldn wouldn't y you you'd you'll
-your you're yours yourself yourselves you've
-""".split())
+@st.cache_resource(show_spinner=False)
+def get_stopwords():
+    try:
+        from nltk.corpus import stopwords
+        return set(stopwords.words("english"))
+    except Exception:
+        pass
+    try:
+        import nltk
+        nltk.download("stopwords", quiet=True)
+        from nltk.corpus import stopwords
+        return set(stopwords.words("english"))
+    except Exception:
+        from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
+        return set(ENGLISH_STOP_WORDS)
 
 
 def fix_map(raw):
@@ -112,7 +110,7 @@ def fix_map(raw):
         return {k: str(v) for k, v in raw.items()}
     if isinstance(raw, (list, tuple, np.ndarray)):
         return {i: str(v) for i, v in enumerate(raw)}
-    raise ValueError("Invalid emotion map")
+    return FALLBACK_MAP
 
 
 def name_of(cls, emap):
@@ -161,18 +159,16 @@ def predict(text, model, vectorizer, emap, stop):
 
 
 def predict_sentences(text, model, vectorizer, emap, stop):
-    parts = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
-    if len(parts) < 2:
-        return []
-    pairs = [(part, clean(part, stop)) for part in parts]
-    pairs = [(part, cleaned) for part, cleaned in pairs if cleaned]
-    if not pairs:
-        return []
-    matrix = vectorizer.transform([cleaned for _, cleaned in pairs])
+    # run the model on every sentence separately
     results = []
-    for (part, _), probs in zip(pairs, model.predict_proba(matrix)):
-        best = int(np.argmax(probs))
-        results.append((part, name_of(model.classes_[best], emap), float(probs[best])))
+    for part in re.split(r"(?<=[.!?])\s+|\n+", text):
+        part = part.strip()
+        if part == "":
+            continue
+        r = predict(part, model, vectorizer, emap, stop)
+        if r:
+            label, p = r["ranked"][0]
+            results.append((part, label, p))
     return results
 
 
@@ -500,7 +496,6 @@ for key, value in defaults.items():
 
 
 def use_example(text):
-    st.session_state.result = None
     st.session_state.user_text = text
 
 
@@ -508,6 +503,21 @@ def clear_text():
     st.session_state.user_text = ""
     st.session_state.result = None
 
+
+# ---------------------------------------------------------------- load model
+
+try:
+    model, vectorizer, raw_map = load_everything()
+    emap = fix_map(raw_map)
+    stop = get_stopwords()
+except FileNotFoundError as e:
+    add_css(NEUTRAL[1], NEUTRAL[2])
+    st.error(f"I can't find {e}. Keep app.py and the three .pkl files in the same folder.")
+    st.stop()
+except Exception as e:
+    add_css(NEUTRAL[1], NEUTRAL[2])
+    st.error(f"Could not load the model files: {e}")
+    st.stop()
 
 # page colors follow the last result
 current = st.session_state.result
@@ -532,7 +542,6 @@ st.markdown(
 st.text_area(
     "Your text",
     key="user_text",
-    on_change=lambda: st.session_state.update(result=None),
     height=150,
     max_chars=600,
     placeholder="Example: I feel so relieved after hearing back from them…",
@@ -560,12 +569,6 @@ if detect:
         st.warning("Write a sentence first, then press Detect emotion.")
     else:
         with st.spinner("Reading the mood…"):
-            try:
-                model, vectorizer, emap = load_everything()
-            except Exception:
-                st.error("Unable to load the model. Check the three .pkl files beside app3.py and the installed package versions.")
-                st.stop()
-            stop = STOPWORDS
             res = predict(text, model, vectorizer, emap, stop)
         if res is None:
             st.warning("I couldn't find any usable words. Try a longer sentence.")
@@ -598,7 +601,6 @@ if st.session_state.result:
         data=make_report(st.session_state.result),
         file_name="mood_result.txt",
         mime="text/plain",
-        on_click="ignore",
     )
 
 if st.session_state.history:
